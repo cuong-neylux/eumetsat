@@ -1,0 +1,577 @@
+ENHANCEMENT 1  ZTM_TRV_RPRTEC00.    "active version
+* neylux CL 06/2023: Additional hours for trip type flight and train, perform exceeding hotel cost for simulation
+* Add additional hours to the last argu record, if train or flight expense type detected
+* Search for train or flight expense type
+    DATA: lv_entries_nr TYPE I.
+    DATA: lv_3hours TYPE abap_bool.
+    DATA: lv_2hours TYPE abap_bool.
+    DATA: lv_hour TYPE n LENGTH 2.
+    DATA: ls_uebpa LIKE uebpa.
+    DATA: ls_t706u TYPE t706u.
+    DATA: ls_t706v TYPE t706v.
+    DATA: lv_kzpah TYPE kzpah VALUE 'P'.
+    DATA: lv_useraction_combi TYPE C LENGTH 19.
+    DATA: lv_simulation_combi TYPE C LENGTH 19.
+    DATA: lv_useraction TYPE n LENGTH 1.
+    DATA: lv_pernr1 TYPE pernr_d.
+    DATA: lv_tripno1 TYPE reinr.
+    DATA: lv_pernr2 TYPE pernr_d.
+    DATA: lv_tripno2 TYPE reinr.
+    DATA: ls_exbel LIKE exbel.
+    DATA: ls_beler LIKE beler.
+    DATA: lv_days TYPE I.
+    DATA: lv_hours TYPE n LENGTH 2.
+    DATA: lv_betrg LIKE beleg-betrg.
+    DATA: lv_dsa LIKE beleg-betrg.
+    DATA: lv_dsa_exhb LIKE beleg-betrg.
+    DATA: lv_dsa_exh LIKE beleg-betrg.
+    DATA: lv_simulation TYPE C LENGTH 1.
+    DATA: ls_zweck LIKE zweck.
+    DATA: lv_date_txt TYPE C LENGTH 10.
+    DATA: lv_time_txt TYPE C LENGTH 6.
+    DATA: lv_fullname TYPE ad_namtext.
+    DATA: ls_user TYPE qisrsuser_data.
+    DATA: lv_comment TYPE string.
+    DATA: ls_abzug LIKE abzug.
+    DATA: ls_beleg TYPE PTK03.
+    DATA: lt_beleg TYPE TABLE OF PTK03.
+    DATA: lv_belnr TYPE NRBEL.
+    DATA: lv_new_acco_logic TYPE abap_bool.
+    DATA: lv_belnr_nc TYPE n LENGTH 3.
+    DATA: ls_zfi_acco24_date TYPE zfi_acco24_date.
+    CONSTANTS: lc_3hours_comment TYPE textr VALUE '[SYSTEM MESSAGE]: 3 additional hours are added to the calculation'.
+    CONSTANTS: lc_2hours_comment TYPE textr VALUE '[SYSTEM MESSAGE]: 2 additional hours are added to the calculation'.
+* >>> Begin of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+* New flags, helper fields and comment texts for the one-way trip types
+* G = Flight – one way (+1.5 h), U = Train – one way (+1 h)
+    DATA: lv_1_5hours TYPE abap_bool.                                   " Flight – one way detected
+    DATA: lv_1hour TYPE abap_bool.                                      " Train – one way detected
+* >>> Begin of enhancement – Cuong Luc (neylux GmbH) – 01.12.2026 – Additional hours travel time
+* Helper fields for the virtual end time (replace lv_add_minutes / lv_start_minutes / lv_end_minutes of 16.11.2026)
+    DATA: lv_add_seconds TYPE I.                                        " Seconds to add (5400 or 3600)
+    DATA: lv_seconds TYPE I.                                            " Virtual end time in seconds
+    DATA: lv_uhrb1_virt LIKE argu-uhrb1.                                " Virtual end time (actual end + added time)
+    DATA: lv_anstd_act LIKE argu-anstd.                                 " Hours with the actual end time
+    DATA: lv_anstd_virt LIKE argu-anstd.                                " Hours with the virtual end time
+    DATA: lv_anstd_delta TYPE I.                                        " Hours to add to ARGU-ANSTD
+    DATA: lv_ss TYPE n LENGTH 2.
+* <<< End of enhancement – Cuong Luc (neylux GmbH) – 01.12.2026 – Additional hours travel time
+    DATA: lv_hh TYPE n LENGTH 2.
+    DATA: lv_mm TYPE n LENGTH 2.
+    CONSTANTS: lc_kzrea_flight_ow TYPE c LENGTH 1 VALUE 'G'.             " Statutory trip type Flight – one way
+    CONSTANTS: lc_kzrea_train_ow TYPE c LENGTH 1 VALUE 'U'.              " Statutory trip type Train – one way
+    CONSTANTS: lc_1_5hours_comment TYPE textr VALUE '[SYSTEM MESSAGE]: 1.5 additional hours added to the calculation'.
+    CONSTANTS: lc_1hour_comment TYPE textr VALUE '[SYSTEM MESSAGE]: 1 additional hour is added to the calculation'.
+* <<< End of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+    FIELD-SYMBOLS: <fs_argu> LIKE argu.
+    FIELD-SYMBOLS: <fs_beleg> LIKE beleg.
+ 
+ 
+* ------------------------------------------------------ Prepare for calculation: BEGIN -------------------------------
+    lv_3hours = abap_false.
+    lv_2hours = abap_false.
+* >>> Begin of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+* Initialize the flags for the one-way trip types
+    lv_1_5hours = abap_false.
+    lv_1hour = abap_false.
+* <<< End of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+ 
+* Get the date and time text
+    CONCATENATE sy-datum+6(2) '/' sy-datum+4(2) '/' sy-datum(4) INTO lv_date_txt.
+    CONCATENATE sy-uzeit(2) ':' sy-uzeit+2(2) INTO lv_time_txt.
+ 
+* Get fullname of the current user
+    CLEAR ls_user.
+    CALL FUNCTION 'ISR_GET_USER_DETAILS'
+    EXPORTING
+      id_user_id     = sy-uname
+    CHANGING
+      is_user_data   = ls_user
+    EXCEPTIONS
+      user_not_found = 1.
+ 
+* Read reimburstment amount from table T706U
+    CLEAR: ls_t706u.
+    SELECT SINGLE * FROM t706u INTO ls_t706u
+    WHERE
+    morei = t_head-morei    AND
+    kzpah = lv_kzpah        AND
+    lndgr =  t_head-zland   AND
+    rgion =  t_head-HRGIO   AND
+    berei =  t_head-berei   AND
+    endda >=  t_head-datv1  AND
+    begda <=  t_head-datv1.
+ 
+    IF ls_t706u IS NOT INITIAL.
+      ls_t706u-betfz = ls_t706u-betfz / 100.
+      ls_t706u-betfa = ls_t706u-betfa / 100.
+      ls_t706u-betku = ls_t706u-betku / 100.
+    ENDIF.
+ 
+* Read reimburstment amount from T706V
+    CLEAR: ls_t706v.
+    SELECT SINGLE * FROM t706v INTO ls_t706v
+    WHERE
+    morei = t_head-morei   AND
+    kzpah = lv_kzpah       AND
+    lndgr = t_head-zland   AND
+    rgion = t_head-HRGIO   AND
+    berei = t_head-berei   AND
+    endda >= t_head-datv1  AND
+    begda <= t_head-datv1  AND
+    anzta >= 99            AND
+    anstd >= 24.
+ 
+    IF ls_t706v IS NOT INITIAL.
+      ls_t706v-betfz = ls_t706v-betfz / 100.
+      ls_t706v-betfa = ls_t706v-betfa / 100.
+      ls_t706v-betku = ls_t706v-betku / 100.
+    ENDIF.
+ 
+    IF ls_t706u IS NOT INITIAL AND ls_t706v IS NOT INITIAL.
+      CLEAR: lv_dsa.
+      lv_dsa = ls_t706u-betfa + ls_t706v-betfa.
+    ENDIF.
+ 
+* Check if statutory trip type is Flight
+    IF t_head-kzrea = 'F'.
+      lv_3hours = abap_true.
+    ENDIF.
+ 
+* Check if the statutory trip type is Train
+    IF t_head-kzrea = 'T'.
+      lv_2hours = abap_true.
+    ENDIF.
+ 
+* >>> Begin of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+* Check if the statutory trip type is Flight – one way (+1.5 hours)
+    IF t_head-kzrea = lc_kzrea_flight_ow.
+      lv_1_5hours = abap_true.
+    ENDIF.
+ 
+* Check if the statutory trip type is Train – one way (+1 hour)
+    IF t_head-kzrea = lc_kzrea_train_ow.
+      lv_1hour = abap_true.
+    ENDIF.
+* <<< End of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+* ------------------------------------------------------ Prepare for calculation: END ---------------------------------
+ 
+* --------------------------------------------------- Delete system message from comment field: BEGIN -------------------------------------------
+    CLEAR: ls_zweck.
+    LOOP AT zweck[] INTO ls_zweck.
+* Delete system message for additional hours
+      IF ls_zweck-zeile CS lc_3hours_comment OR ls_zweck-zeile CS lc_2hours_comment.
+        DELETE zweck[] INDEX sy-tabix.
+* >>> Begin of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+* Also delete the system messages of the one-way trip types, so they are not duplicated on re-simulation
+      ELSEIF ls_zweck-zeile CS lc_1_5hours_comment OR ls_zweck-zeile CS lc_1hour_comment.
+        DELETE zweck[] INDEX sy-tabix.
+* <<< End of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+      ENDIF.
+    ENDLOOP.
+* --------------------------------------------------- Delete system message from comment field: END ---------------------------------------------
+ 
+* ------------------------------------------------------ Add comment details: BEGIN -----------------------------------------------------------
+    IF ls_user IS NOT INITIAL.
+      lv_fullname = ls_user-fullname.
+ 
+      CLEAR: ls_zweck.
+      READ TABLE zweck[] INTO ls_zweck INDEX 1.
+      IF ls_zweck IS NOT INITIAL.
+        IF ( NOT ls_zweck-zeile CP '*[*,*,*]*' ) AND ( NOT ls_zweck-zeile CS '[SYSTEM MESSAGE]' ).              " new comment detected
+          CLEAR ls_zweck.
+          CONCATENATE '[' lv_fullname ',' lv_date_txt ',' lv_time_txt ']' INTO ls_zweck-zeile.
+          INSERT ls_zweck INTO zweck[] INDEX 1.                                                                 " add user name and time in the first line
+        ENDIF.
+      ENDIF.
+    ENDIF.
+* ------------------------------------------------------ Add comment details: END -------------------------------------------------------------
+ 
+* ------------------------------------------------------ Calculate additional hours and process comments: BEGIN -------------------------------
+* Add 3 additional hours to the last argu record
+    DESCRIBE TABLE argu[] LINES lv_entries_nr.
+    READ TABLE argu[] INDEX lv_entries_nr ASSIGNING <fs_argu>.
+ 
+    lv_hour = t_head-uhrb1(2).                                                                                    " hour of the end trip
+    READ TABLE uebpa[] INTO ls_uebpa INDEX 1.
+* >>> Begin of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+* Extend the entry condition with the one-way trip types (original line commented out)
+*    IF lv_3hours = abap_true OR lv_2hours = abap_true.
+    IF lv_3hours = abap_true OR lv_2hours = abap_true
+    OR lv_1_5hours = abap_true OR lv_1hour = abap_true.
+* <<< End of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+      IF t_head-schem <> '03' AND t_head-schem <> '06'.                                                             " Trip schema is not 03 or 06
+        IF t_head-berei <> 2.
+          IF lv_3hours = abap_true.                                                                                     " not statutory leave
+* Add a line in the comment about the additional hours
+            ls_zweck-zeile = lc_3hours_comment.
+            APPEND ls_zweck TO zweck[].
+* Add 3 hours to the recording time: affecting Meals per diem
+            IF t_perio-VERPA = 'X'.                                                                                 " Meals per diem is ticked
+              IF <fs_argu> IS ASSIGNED.
+                IF <fs_argu>-anstd + 3 > 24.
+                  <fs_argu>-anstd = 24.
+                ELSE.
+                  <fs_argu>-anstd = <fs_argu>-anstd + 3.
+                ENDIF.
+              ENDIF.
+            ENDIF.
+ 
+ 
+** Add a day for accommodation if the additional hours make a new overnight
+*            IF t_perio-UEBKZ = 'X'.                                                                               " Accomodation is ticked
+*              lv_hour = lv_hour + 3.
+*              IF lv_hour GE 24.
+*                IF ls_uebpa IS NOT INITIAL.
+*                  ls_uebpa-anzal = ls_uebpa-anzal + 1.
+*                ELSE.
+*                  IF t706u_betfa IS INITIAL OR t706u_betfa = '0.00'.
+*                    ls_uebpa-gbtfa = ls_t706u-betfa.
+*                    ls_uebpa-gbtfz = ls_t706u-betfz.
+*                    ls_uebpa-gbtku = ls_t706u-betku.
+*                  ELSE.
+*                    ls_uebpa-gbtfa = t706u_betfa.
+*                    ls_uebpa-gbtfz = t706u_betfz.
+*                    ls_uebpa-gbtku = t706u_betku.
+*                  ENDIF.
+*
+*                  ls_uebpa-anzal = 1.
+*                  ls_uebpa-datv1 = t_head-datv1.
+*                  ls_uebpa-datb1 = t_head-datb1.
+*                  ls_uebpa-zikey = ' ='.
+*                  ls_uebpa-waers = t_perio-waers.
+*                  "APPEND ls_uebpa TO uebpa[].
+*                ENDIF.
+** neylux CL 09/2023: Add deduction to last night
+**              ls_abzug-ABDAT = ls_uebpa-DATB1 + 1.
+**              ls_abzug-UEBERNACHT = 'X'.
+**              APPEND ls_abzug TO abzug[].
+** neylux CL 09/2023: End of changes
+*              ENDIF.
+*            ENDIF.
+ 
+        ELSEIF lv_2hours = abap_true.
+            IF t_head-berei <> 2.                                                                                    " not statutory leave
+* Add a line in the comment about the additional hours
+              ls_zweck-zeile = lc_2hours_comment.
+              APPEND ls_zweck TO zweck[].
+            ENDIF.
+* Add 2 hours to the recording time, this will impact the meals per diem
+            IF t_perio-VERPA = 'X'.                                                                     " Meals per diem is ticked
+              IF <fs_argu> IS ASSIGNED.
+                IF <fs_argu>-anstd + 2 > 24.
+                  <fs_argu>-anstd = 24.
+                ELSE.
+                  <fs_argu>-anstd = <fs_argu>-anstd + 2.
+                ENDIF.
+              ENDIF.
+            ENDIF.
+ 
+ 
+** Add a day for accommodation if the additional hours make a new overnight
+*            IF t_perio-UEBKZ = 'X'.                                                                     " Accomodation is ticked
+*              lv_hour = lv_hour + 2.
+*              IF lv_hour GE 24.
+*                IF ls_uebpa IS NOT INITIAL.
+*                  ls_uebpa-anzal = ls_uebpa-anzal + 1.
+*                ELSE.
+*                  IF t706u_betfa IS INITIAL OR t706u_betfa = '0.00'.
+*                    ls_uebpa-gbtfa = ls_t706u-betfa.
+*                    ls_uebpa-gbtfz = ls_t706u-betfz.
+*                    ls_uebpa-gbtku = ls_t706u-betku.
+*                  ELSE.
+*                    ls_uebpa-gbtfa = t706u_betfa.
+*                    ls_uebpa-gbtfz = t706u_betfz.
+*                    ls_uebpa-gbtku = t706u_betku.
+*                  ENDIF.
+*                  ls_uebpa-anzal = 1.
+*                  ls_uebpa-datv1 = t_head-datv1.
+*                  ls_uebpa-datb1 = t_head-datb1.
+*                  ls_uebpa-zikey = ' ='.
+*                  ls_uebpa-waers = t_perio-waers.
+*                  "APPEND ls_uebpa TO uebpa[].
+*                ENDIF.
+** neylux CL 09/2023: Add deduction to last night
+**              ls_abzug-ABDAT = ls_uebpa-DATB1 + 1.
+**              ls_abzug-UEBERNACHT = 'X'.
+**              APPEND ls_abzug TO abzug[].
+** neylux CL 09/2023: End of changes
+*              ENDIF.
+*            ENDIF.
+ 
+* >>> Begin of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+* Flight – one way (+1.5 h) / Train – one way (+1 h): meals per diem only, accommodation not affected (as for F/T)
+        ELSEIF lv_1_5hours = abap_true OR lv_1hour = abap_true.
+* Set the time to add and the comment line about the additional time
+          CLEAR ls_zweck.
+          IF lv_1_5hours = abap_true.
+* >>> Begin of enhancement – Cuong Luc (neylux GmbH) – 01.12.2026 – Additional hours travel time
+            lv_add_seconds = 5400.                                                                        " 1.5 hours
+* <<< End of enhancement – Cuong Luc (neylux GmbH) – 01.12.2026 – Additional hours travel time
+            ls_zweck-zeile = lc_1_5hours_comment.
+          ELSE.
+* >>> Begin of enhancement – Cuong Luc (neylux GmbH) – 01.12.2026 – Additional hours travel time
+            lv_add_seconds = 3600.                                                                        " 1 hour
+* <<< End of enhancement – Cuong Luc (neylux GmbH) – 01.12.2026 – Additional hours travel time
+            ls_zweck-zeile = lc_1hour_comment.
+          ENDIF.
+          APPEND ls_zweck TO zweck[].
+ 
+* >>> Begin of enhancement – Cuong Luc (neylux GmbH) – 01.12.2026 – Additional hours travel time
+* Add the time only to the calculated duration (ARGU-ANSTD) of the last ARGU record.
+* The actual end time (ARGU-DATB1/UHRB1) is NOT changed - only a local virtual end time is used.
+* The hours are calculated with the standard routine BERECHNE_STUNDEN and the same rounding ('-')
+* as in REGEL_2400_01, and only the difference is added. This keeps all standard corrections of
+* ANSTD (e.g. 16-08 rule, several trips on one day) that ran before this point.
+          IF t_perio-verpa = 'X'.                                                                         " Meals per diem is ticked
+            IF <fs_argu> IS ASSIGNED.
+* Virtual end time = actual end time + additional time, max. 24:00 of the same day
+              lv_hh = <fs_argu>-uhrb1(2).
+              lv_mm = <fs_argu>-uhrb1+2(2).
+              lv_ss = <fs_argu>-uhrb1+4(2).
+              lv_seconds = lv_hh * 3600 + lv_mm * 60 + lv_ss + lv_add_seconds.
+              IF lv_seconds >= 86400.
+                lv_uhrb1_virt = '240000'.
+              ELSE.
+                lv_hh = lv_seconds DIV 3600.
+                lv_mm = ( lv_seconds MOD 3600 ) DIV 60.
+                lv_ss = lv_seconds MOD 60.
+                CONCATENATE lv_hh lv_mm lv_ss INTO lv_uhrb1_virt.
+              ENDIF.
+ 
+* Hours with the actual end time and with the virtual end time (standard routine, rounding down as REGEL_2400_01)
+              PERFORM berechne_stunden
+              USING   <fs_argu>-datv1 <fs_argu>-uhrv1
+                      <fs_argu>-datb1 <fs_argu>-uhrb1 '-' lv_anstd_act.
+              PERFORM berechne_stunden
+              USING   <fs_argu>-datv1 <fs_argu>-uhrv1
+                      <fs_argu>-datb1 lv_uhrb1_virt  '-' lv_anstd_virt.
+ 
+* Add only the extra full hours to the duration calculated by the standard, cap at 24 hours (same as F/T)
+              lv_anstd_delta = lv_anstd_virt - lv_anstd_act.
+              IF <fs_argu>-anstd + lv_anstd_delta > 24.
+                <fs_argu>-anstd = 24.
+              ELSE.
+                <fs_argu>-anstd = <fs_argu>-anstd + lv_anstd_delta.
+              ENDIF.
+            ENDIF.
+          ENDIF.
+          CLEAR: lv_add_seconds, lv_seconds, lv_uhrb1_virt, lv_anstd_act, lv_anstd_virt, lv_anstd_delta,
+                 lv_hh, lv_mm, lv_ss.
+* <<< End of enhancement – Cuong Luc (neylux GmbH) – 01.12.2026 – Additional hours travel time
+* <<< End of change – Cuong Luc (neylux GmbH) – 16.11.2026 – Requirement 2
+ 
+          ENDIF.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+* ------------------------------------------------------ Calculate additional hours and process comments: END -------------------------------
+    CLEAR ls_zfi_acco24_date.
+    lv_new_acco_logic = abap_false.
+    SELECT SINGLE * FROM zfi_acco24_date INTO ls_zfi_acco24_date WHERE morei = t_head-morei AND start_date <= t_head-datv1.
+    IF sy-subrc = 0.
+      lv_new_acco_logic = abap_true.
+    ENDIF.
+    LOOP AT beleg[] ASSIGNING <fs_beleg>.
+* -------------------------------------- Calculate Exceeding hotel cost: BEGIN ----------------------------------------------------
+      IF <fs_beleg> IS ASSIGNED.
+        IF <fs_beleg>-spkzl = 'HOEX'.
+* Clear variables
+          CLEAR: ls_exbel, lv_days.
+* Create new exceeding hotel cost if the expense is more then the reimbustment
+* Get the interval of the stay
+          READ TABLE exbel[] INTO ls_exbel WITH KEY belnr = <fs_beleg>-belnr.
+          IF ls_exbel IS NOT INITIAL.
+            lv_days = ls_exbel-anzal.
+* Calculate expense per day
+            IF lv_days IS NOT INITIAL AND lv_days GT 0.
+              lv_betrg = <fs_beleg>-betrg / lv_days.
+            ENDIF.
+ 
+* If the expense more than the reimbursement value, create a new expense type exceeding hotel cost
+              IF lv_dsa IS NOT INITIAL.
+                lv_dsa_exh = lv_dsa * 50 / 100.
+                IF lv_new_acco_logic = abap_false.
+* ------------------------------------------- Old Accommodation Logic: BEGIN -------------------------------------------------------------------
+                  IF lv_betrg > lv_dsa_exh.
+                    <fs_beleg>-spkzl = 'EXH'.
+                    <fs_beleg>-betrg = ( lv_betrg - lv_dsa_exh ) * lv_days.
+* Update the receipt amount in BELER[] table
+                    READ TABLE beler[] INTO ls_beler WITH KEY belnr =   <fs_beleg>-belnr.
+                    IF ls_beler IS NOT INITIAL.
+                      ls_beler-betrg = <fs_beleg>-betrg * 100.
+                      MODIFY beler[] FROM ls_beler TRANSPORTING betrg WHERE belnr = ls_beler-belnr.
+                      CLEAR ls_beler.
+                    ENDIF.
+                  ELSE.
+                    DELETE exbel[] WHERE belnr = <fs_beleg>-belnr.
+                    DELETE beler[] WHERE belnr = <fs_beleg>-belnr.
+                    DELETE beleg[] WHERE belnr = <fs_beleg>-belnr.                                                  " Delete the HOEX expense
+                  ENDIF.
+* ------------------------------------------- Old Accommodation Logic: END -------------------------------------------------------------------
+                ENDIF.
+              ENDIF.
+              CLEAR: ls_exbel, lv_days, lv_betrg, ls_beler.
+          ENDIF.
+        ENDIF.
+*        IF <fs_beleg>-spkzl = 'HTL'.
+** Clear variables
+*          CLEAR: ls_exbel, lv_days.
+** Create new exceeding hotel cost if the expense is more then the reimbustment
+** Get the interval of the stay
+*          READ TABLE exbel[] INTO ls_exbel WITH KEY belnr = <fs_beleg>-belnr.
+*          IF ls_exbel IS NOT INITIAL.
+*            lv_days = ls_exbel-anzal.
+** Calculate expense per day
+*            IF lv_days IS NOT INITIAL AND lv_days GT 0.
+*              lv_betrg = <fs_beleg>-betrg / lv_days.
+*            ENDIF.
+*
+** If the expense more than the reimbursement value, create a new expense type exceeding hotel cost
+*              IF lv_dsa IS NOT INITIAL.
+*                lv_dsa_exh = lv_dsa * 50 / 100.
+*                IF lv_new_acco_logic = abap_true.
+** ------------------------------------------- New Accommodation Logic: BEGIN -------------------------------------------------------------------
+*                  IF lv_betrg > lv_dsa_exh.                                                                         " Amount is larger than DSA EXH
+** Set the amount of HOEX to DSA_EXH
+*                    <fs_beleg>-betrg = lv_dsa_exh * lv_days.
+** Create new receipt EXH
+*                    CLEAR: lt_beleg, ls_beleg, lv_belnr, lv_belnr_nc.
+*                    MOVE-CORRESPONDING EXACT beleg[] TO lt_beleg.
+*                    SORT lt_beleg BY belnr DESCENDING.
+*                    READ TABLE lt_beleg INTO ls_beleg INDEX 1.
+*                    lv_belnr = ls_beleg-belnr.
+*                    lv_belnr_nc = lv_belnr.
+*                    lv_belnr_nc = lv_belnr_nc + 1.
+*                    lv_belnr = lv_belnr_nc.                                                                         " New receipt line number
+*
+*                    CLEAR ls_beleg.
+*                    MOVE-CORRESPONDING EXACT <fs_beleg> TO ls_beleg.
+*                    ls_beleg-belnr = lv_belnr.
+*                    ls_beleg-spkzl = 'EXH'.
+*                    ls_beleg-betrg = ( lv_betrg - lv_dsa_exh ) * lv_days.                                           " Set the amount as the diffence btw. HOEX and DSA
+*                    APPEND ls_beleg TO beleg[].
+*
+*                    CLEAR ls_beler.
+*                    READ TABLE beler[] INTO ls_beler WITH KEY belnr = <fs_beleg>-belnr.
+*                    ls_beler-belnr = lv_belnr.
+*                    ls_beler-betrg = ls_beleg-betrg * 100.
+*                    APPEND ls_beler TO beler[].
+*
+*                    CLEAR ls_exbel.
+*                    READ TABLE exbel[] INTO ls_exbel WITH KEY belnr = <fs_beleg>-belnr.
+*                    ls_exbel-belnr = lv_belnr.
+*                    APPEND ls_exbel TO exbel[].
+*                  ELSE.                                                                                             " Amount is smaller equal to DSA EXH => DO NOTHING
+*                  ENDIF.
+** ------------------------------------------- New Accommodation Logic: BEGIN -------------------------------------------------------------------
+*                ENDIF.
+*              ENDIF.
+*              CLEAR: ls_exbel, lv_days, lv_betrg, ls_beler.
+*          ENDIF.
+*        ENDIF.
+      ENDIF.
+* -------------------------------------- Calculate Exceeding hotel cost: END ---------------------------------------------------------------------
+ 
+* -------------------------------------- Calculate Exceeding hotel cost with Breakfast: BEGIN ----------------------------------------------------
+      IF <fs_beleg> IS ASSIGNED.
+        IF <fs_beleg>-spkzl = 'HOEB'.
+* Clear variables
+          CLEAR: ls_exbel, lv_days.
+* Create new exceeding hotel cost with breakfast if the expense is more then the rate
+* Get the interval of the stay
+          READ TABLE exbel[] INTO ls_exbel WITH KEY belnr = <fs_beleg>-belnr.
+          IF ls_exbel IS NOT INITIAL.
+            lv_days = ls_exbel-anzal.
+* Calculate expense per day
+            IF lv_days IS NOT INITIAL AND lv_days GT 0.
+              lv_betrg = <fs_beleg>-betrg / lv_days.
+            ENDIF.
+ 
+              IF lv_dsa IS NOT INITIAL.
+                lv_dsa_exhb = lv_dsa * 60 / 100.
+* If the expense more than the reimbursement value, create a new expense type exceeding hotel cost
+                IF lv_new_acco_logic = abap_false.
+* ------------------------------------------- Old Accommodation Logic: BEGIN -------------------------------------------------------------------
+                  IF lv_betrg > lv_dsa_exhb.
+                    <fs_beleg>-spkzl = 'EXHB'.
+                    <fs_beleg>-betrg = ( lv_betrg - lv_dsa_exhb ) * lv_days.
+* Update the receipt amount in BELER[] table
+                    READ TABLE beler[] INTO ls_beler WITH KEY belnr =   <fs_beleg>-belnr.
+                    IF ls_beler IS NOT INITIAL.
+                      ls_beler-betrg = <fs_beleg>-betrg * 100.
+                      MODIFY beler[] FROM ls_beler TRANSPORTING betrg WHERE belnr = ls_beler-belnr.
+                      CLEAR ls_beler.
+                    ENDIF.
+                  ELSE.
+                    DELETE exbel[] WHERE belnr = <fs_beleg>-belnr.
+                    DELETE beler[] WHERE belnr = <fs_beleg>-belnr.
+                    DELETE beleg[] WHERE belnr = <fs_beleg>-belnr.                                                  " Delete the HOEX expense
+                  ENDIF.
+                ENDIF.
+                CLEAR: ls_exbel, lv_days, lv_betrg.
+              ENDIF.
+          ENDIF.
+        ENDIF.
+*        IF <fs_beleg>-spkzl = 'HTLB'.
+** Clear variables
+*          CLEAR: ls_exbel, lv_days.
+** Create new exceeding hotel cost with breakfast if the expense is more then the rate
+** Get the interval of the stay
+*          READ TABLE exbel[] INTO ls_exbel WITH KEY belnr = <fs_beleg>-belnr.
+*          IF ls_exbel IS NOT INITIAL.
+*            lv_days = ls_exbel-anzal.
+** Calculate expense per day
+*            IF lv_days IS NOT INITIAL AND lv_days GT 0.
+*              lv_betrg = <fs_beleg>-betrg / lv_days.
+*            ENDIF.
+*
+*              IF lv_dsa IS NOT INITIAL.
+*                lv_dsa_exhb = lv_dsa * 60 / 100.
+** If the expense more than the reimbursement value, create a new expense type exceeding hotel cost
+*                IF lv_new_acco_logic = abap_true.
+** ------------------------------------------- New Accommodation Logic: BEGIN -------------------------------------------------------------------
+*                  IF lv_betrg > lv_dsa_exh.                                                                         " Amount is larger than DSA EXH
+** Set the amount of HOEX to DSA_EXH
+*                    <fs_beleg>-betrg = lv_dsa_exh * lv_days.
+** Create new receipt EXH
+*                    CLEAR: lt_beleg, ls_beleg, lv_belnr, lv_belnr_nc.
+*                    MOVE-CORRESPONDING EXACT beleg[] TO lt_beleg.
+*                    SORT lt_beleg BY belnr DESCENDING.
+*                    READ TABLE lt_beleg INTO ls_beleg INDEX 1.
+*                    lv_belnr = ls_beleg-belnr.
+*                    lv_belnr_nc = lv_belnr.
+*                    lv_belnr_nc = lv_belnr_nc + 1.
+*                    lv_belnr = lv_belnr_nc.                                                                         " New receipt line number
+*
+*                    CLEAR ls_beleg.
+*                    MOVE-CORRESPONDING EXACT <fs_beleg> TO ls_beleg.
+*                    ls_beleg-belnr = lv_belnr.
+*                    ls_beleg-spkzl = 'EXHB'.
+*                    ls_beleg-betrg = ( lv_betrg - lv_dsa_exhb ) * lv_days.                                           " Set the amount as the diffence btw. HOEX and DSA
+*                    APPEND ls_beleg TO beleg[].
+*
+*                    CLEAR ls_beler.
+*                    READ TABLE beler[] INTO ls_beler WITH KEY belnr = <fs_beleg>-belnr.
+*                    ls_beler-belnr = lv_belnr.
+*                    ls_beler-betrg = ls_beleg-betrg * 100.
+*                    APPEND ls_beler TO beler[].
+*
+*                    CLEAR ls_exbel.
+*                    READ TABLE exbel[] INTO ls_exbel WITH KEY belnr = <fs_beleg>-belnr.
+*                    ls_exbel-belnr = lv_belnr.
+*                    APPEND ls_exbel TO exbel[].
+*                  ELSE.                                                                                             " Amount is smaller equal to DSA EXH => DO NOTHING
+*                  ENDIF.
+** ------------------------------------------- New Accommodation Logic: BEGIN -------------------------------------------------------------------
+*                ENDIF.
+*                CLEAR: ls_exbel, lv_days, lv_betrg.
+*              ENDIF.
+*          ENDIF.
+*        ENDIF.
+      ENDIF.
+* -------------------------------------- Calculate Exceeding hotel cost with Breakfast: END ----------------------------------------------------
+    ENDLOOP.
+* neylux CL 06/2023: End of changes
+ENDENHANCEMENT.
+ 
